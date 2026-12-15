@@ -11,17 +11,21 @@ from pathlib import Path
 from tkinter import filedialog
 
 if __package__:
+    from .autoplay import AutoPlayController, normalize_automation_config
     from .decision_client import DecisionClient, extract_winrate
-    from .hs_config import ensure_log_config, find_latest_power_log, find_latest_session_dir, find_logs_root
+    from .hs_config import ensure_client_config, ensure_log_config, find_latest_power_log, find_latest_session_dir, find_logs_root
     from .menu_tracker import MenuLogTracker
     from .power_log_parser import PowerLogTracker
     from .profiles import DEFAULT_GLOBAL_CONFIG, list_profiles, resolve_profile_config
+    from .win_input import DryRunInputDriver, Win32InputDriver
 else:
+    from autoplay import AutoPlayController, normalize_automation_config
     from decision_client import DecisionClient, extract_winrate
-    from hs_config import ensure_log_config, find_latest_power_log, find_latest_session_dir, find_logs_root
+    from hs_config import ensure_client_config, ensure_log_config, find_latest_power_log, find_latest_session_dir, find_logs_root
     from menu_tracker import MenuLogTracker
     from power_log_parser import PowerLogTracker
     from profiles import DEFAULT_GLOBAL_CONFIG, list_profiles, resolve_profile_config
+    from win_input import DryRunInputDriver, Win32InputDriver
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -34,6 +38,8 @@ _TRACE_EVENTS = frozenset({
     "log_opened", "log_unavailable", "log_parse_error", "session_changed",
     "match_started", "match_ended", "model_ready", "model_missing", "model_error",
     "request_error", "winrate_error", "replay_error", "config_save_error", "hotkey_error",
+    "autoplay_on", "autoplay_off", "auto_queue_on", "auto_queue_off",
+    "autoplay_action", "autoplay_user_interrupt", "autoplay_error",
 })
 _UI_CONFIG_KEYS = ("active_profile", "logs_root", "alpha", "x", "y")
 UI_FONT = "PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI"
@@ -157,8 +163,27 @@ class AdvisorOverlayApp:
         self.turn_eval_count = 0
         self.last_eval_turn = -1
         self.drag_offset = (0, 0)
+        self.auto_cfg = normalize_automation_config(self.profile.get("automation"))
+        self.autoplay = AutoPlayController(
+            tracker=self.tracker,
+            menu_tracker=self.menu_tracker,
+            tracker_lock=self.tracker_lock,
+            config=self.auto_cfg,
+            driver=self._make_input_driver(self.auto_cfg["dry_run"]),
+            on_status=lambda text: self.ui_queue.put(("auto_status", text)),
+            on_state_change=lambda *_args: self.ui_queue.put(("auto_state", None)),
+            on_trace=_trace,
+            request_re_advise=self._request_re_advise,
+            get_profile_deck_name=lambda: self._active_cfg().get("deck_name", ""),
+        )
         self._build_ui()
         self._start_background_threads()
+
+    @staticmethod
+    def _make_input_driver(dry_run: bool):
+        if sys.platform == "win32" and not dry_run:
+            return Win32InputDriver()
+        return DryRunInputDriver()
 
     @staticmethod
     def _new_tracker(profile):
@@ -221,7 +246,7 @@ class AdvisorOverlayApp:
         alpha = min(1.0, max(0.25, float(self.cfg["alpha"])))
         self.root.attributes("-alpha", alpha)
         self.root.configure(bg="#141722")
-        self.root.geometry(f"400x440+{int(self.cfg.get('x', 20))}+{int(self.cfg.get('y', 60))}")
+        self.root.geometry(f"400x490+{int(self.cfg.get('x', 20))}+{int(self.cfg.get('y', 60))}")
 
         # Outer border frame
         outer = tk.Frame(self.root, bg="#2c3550", padx=1, pady=1)
@@ -300,6 +325,20 @@ class AdvisorOverlayApp:
             self.lock_btn.configure(state=tk.DISABLED)
         self.lock_btn.pack(side=tk.RIGHT)
 
+        # Automation toolbar
+        auto_bar = tk.Frame(body, bg="#141722", pady=2)
+        auto_bar.pack(fill=tk.X)
+        self.auto_btn = self._make_btn(auto_bar, "自动打牌:关", self.toggle_autoplay)
+        self.auto_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self.queue_btn = self._make_btn(auto_bar, "自动续局:关", self.toggle_auto_queue)
+        self.queue_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self.dry_run_btn = self._make_btn(auto_bar, "演练:关", self.toggle_dry_run)
+        self.dry_run_btn.pack(side=tk.LEFT, padx=(0, 4))
+        if sys.platform != "win32":
+            self.auto_btn.configure(state=tk.DISABLED)
+            self.queue_btn.configure(state=tk.DISABLED)
+        self._refresh_auto_buttons()
+
         # Opponent inference pill
         self.post_var = tk.StringVar(value="等待炉石对局")
         self.post_lbl = tk.Label(body, textvariable=self.post_var, fg="#8ecae6", bg="#1a2234",
@@ -310,7 +349,12 @@ class AdvisorOverlayApp:
         self.winrate_var = tk.StringVar(value="预估胜率：--")
         self.winrate_lbl = tk.Label(body, textvariable=self.winrate_var, fg="#9fb3c8", bg="#14212e",
                                     anchor="w", padx=8, pady=3, font=(UI_FONT, 9))
-        self.winrate_lbl.pack(fill=tk.X, pady=(0, 6))
+        self.winrate_lbl.pack(fill=tk.X, pady=(0, 2))
+
+        self.auto_status_var = tk.StringVar(value="自动操作：已关闭（F10 开关 / F11 续局）")
+        self.auto_status_lbl = tk.Label(body, textvariable=self.auto_status_var, fg="#a5b4fc", bg="#141928",
+                                        anchor="w", padx=8, pady=3, font=(UI_FONT, 8))
+        self.auto_status_lbl.pack(fill=tk.X, pady=(0, 6))
 
         # Lethal / Warning banner (hidden unless needed)
         self.banner_var = tk.StringVar(value="")
@@ -537,13 +581,82 @@ class AdvisorOverlayApp:
         self.lock_btn.configure(text="穿透:开" if enabled else "穿透:关",
                                 bg="#0f766e" if enabled else "#232b40")
 
+    def _refresh_auto_buttons(self):
+        autoplay = getattr(self, "autoplay", None)
+        if autoplay is None:
+            return
+        if hasattr(self, "auto_btn"):
+            on = autoplay.autoplay_enabled
+            self.auto_btn.configure(
+                text="自动打牌:开" if on else "自动打牌:关",
+                bg="#0f766e" if on else "#232b40",
+            )
+        if hasattr(self, "queue_btn"):
+            on = autoplay.auto_queue_enabled
+            self.queue_btn.configure(
+                text="自动续局:开" if on else "自动续局:关",
+                bg="#0f766e" if on else "#232b40",
+            )
+        if hasattr(self, "dry_run_btn"):
+            on = autoplay.dry_run
+            self.dry_run_btn.configure(
+                text="演练:开" if on else "演练:关",
+                bg="#7c2d12" if on else "#232b40",
+            )
+
+    def toggle_autoplay(self):
+        autoplay = getattr(self, "autoplay", None)
+        if autoplay is None:
+            return
+        if sys.platform != "win32" and not autoplay.dry_run:
+            self.footer_var.set("自动操作仅支持 Windows（可开启演练测试）")
+            return
+        autoplay.set_autoplay(not autoplay.autoplay_enabled)
+        self._refresh_auto_buttons()
+
+    def toggle_auto_queue(self):
+        autoplay = getattr(self, "autoplay", None)
+        if autoplay is None:
+            return
+        if sys.platform != "win32" and not autoplay.dry_run:
+            self.footer_var.set("自动续局仅支持 Windows（可开启演练测试）")
+            return
+        autoplay.set_auto_queue(not autoplay.auto_queue_enabled)
+        self._refresh_auto_buttons()
+
+    def toggle_dry_run(self):
+        autoplay = getattr(self, "autoplay", None)
+        if autoplay is None:
+            return
+        new_dry = not autoplay.dry_run
+        autoplay.set_dry_run(new_dry)
+        autoplay.set_driver(self._make_input_driver(new_dry))
+        if sys.platform == "win32" and hasattr(self, "auto_btn"):
+            self.auto_btn.configure(state=tk.NORMAL)
+            self.queue_btn.configure(state=tk.NORMAL)
+        elif hasattr(self, "auto_btn"):
+            state = tk.NORMAL if new_dry else tk.DISABLED
+            self.auto_btn.configure(state=state)
+            self.queue_btn.configure(state=state)
+            if not new_dry:
+                autoplay.set_autoplay(False)
+                autoplay.set_auto_queue(False)
+        self._refresh_auto_buttons()
+
+    def _request_re_advise(self):
+        with self.tracker_lock:
+            if not self.running or not self.model_ready or not self.tracker.in_game:
+                return
+            self.last_scheduled_sig = None
+        self._request_current_advice()
+
     def _hotkey_loop(self):
         try:
             if sys.platform == "win32":
                 read_key = ctypes.windll.user32.GetAsyncKeyState
                 read_key.argtypes = (ctypes.c_int,)
                 read_key.restype = ctypes.c_short
-                keys = {0x77: "F8", 0x78: "F9"}
+                keys = {0x77: "F8", 0x78: "F9", 0x79: "F10", 0x7A: "F11"}
 
                 def is_down(code):
                     return bool(read_key(code) & 0x8000)
@@ -579,6 +692,13 @@ class AdvisorOverlayApp:
             deck_name = self.profile["deck_name"]
             self.tracker.set_deck(deck_name, self.profile.get("own_deck_cards", []), _deck_code(self.profile))
             self._invalidate_advice()
+            autoplay = getattr(self, "autoplay", None)
+            if autoplay is not None:
+                merged_auto = normalize_automation_config(self.profile.get("automation"))
+                for key, val in merged_auto.items():
+                    if key not in ("enabled", "auto_queue", "dry_run"):
+                        autoplay.config[key] = val
+                autoplay.set_tracker(self.tracker, self.menu_tracker)
         self._save_settings()
         self._clear_advice("正在切换模型…")
         self.title_lbl.configure(text=f" {deck_name} 助手")
@@ -591,6 +711,9 @@ class AdvisorOverlayApp:
     def _start_background_threads(self):
         _trace("overlay_started")
         self._start_model()
+        autoplay = getattr(self, "autoplay", None)
+        if autoplay is not None:
+            autoplay.start()
         threading.Thread(target=self._hotkey_loop, daemon=True).start()
         threading.Thread(target=self._watch_power_log, daemon=True).start()
 
@@ -641,6 +764,9 @@ class AdvisorOverlayApp:
     def _invalidate_advice(self):
         self.req_seq += 1
         self.last_scheduled_sig = None
+        autoplay = getattr(self, "autoplay", None)
+        if autoplay is not None:
+            autoplay.on_reset("invalidate")
 
     def _watch_power_log(self):
         try:
@@ -655,6 +781,7 @@ class AdvisorOverlayApp:
         active_file = active_session = stream = None
         next_scan = next_menu_poll = 0
         selected_root = None
+        configured_client_root = None
         try:
             while self.running:
                 now = time.monotonic()
@@ -663,6 +790,12 @@ class AdvisorOverlayApp:
                     next_scan = now + (1.0 if stream is None else 2.0)
                     try:
                         logs_root = find_logs_root(configured_root)
+                        if logs_root is not None and logs_root != configured_client_root:
+                            configured_client_root = logs_root
+                            try:
+                                ensure_client_config(logs_root)
+                            except OSError:
+                                pass
                         session = find_latest_session_dir(logs_root)
                         latest = session / "Power.log" if session else find_latest_power_log(logs_root)
                         changed = (active_session != session or active_file != latest
@@ -677,6 +810,10 @@ class AdvisorOverlayApp:
                                 self.current_log_path = None
                                 self.tracker.reset()
                                 self.menu_tracker = MenuLogTracker()
+                                autoplay = getattr(self, "autoplay", None)
+                                if autoplay is not None:
+                                    autoplay.set_tracker(self.tracker, self.menu_tracker)
+                                    autoplay.on_reset("session_changed")
                                 self._invalidate_advice()
                                 self.ui_queue.put(("session_changed", None))
                             next_menu_poll = 0
@@ -737,6 +874,9 @@ class AdvisorOverlayApp:
                         and scene in ("LOGIN", "HUB", "TOURNAMENT")):
                     self.tracker.in_game = False
                     self._invalidate_advice()
+                    autoplay = getattr(self, "autoplay", None)
+                    if autoplay is not None:
+                        autoplay.on_reset("game_over")
                     self.ui_queue.put(("game_over", None))
 
     def _feed_live_line(self, line):
@@ -748,6 +888,9 @@ class AdvisorOverlayApp:
                 return None
             if event and event[0] in ("game_start", "game_over"):
                 self._invalidate_advice()
+                autoplay = getattr(self, "autoplay", None)
+                if autoplay is not None:
+                    autoplay.on_reset(event[0])
                 self.ui_queue.put((event[0], None))
                 if event[0] == "game_start":
                     self.menu_tracker.mark_gameplay()
@@ -796,9 +939,26 @@ class AdvisorOverlayApp:
 
     def _submit_advice(self, request):
         self.req_seq += 1
+        req_type = request.get("type")
+        match_gen = self.tracker.match_generation
+        choice_id = None
+        state_sig = None
+        if req_type in ("mulligan", "choose"):
+            if (req_type == "mulligan" and self.tracker.mulligan_offer) or (
+                req_type == "choose" and self.tracker.pending_choice
+            ):
+                choice_id = self.tracker.advisor_choice_id(request)
+        elif req_type == "advise":
+            state_sig = self.tracker.state_signature()
         threading.Thread(
             target=self._run_request,
             args=(request, self.req_seq, self.daemon),
+            kwargs={
+                "state_sig": state_sig,
+                "choice_id": choice_id,
+                "match_gen": match_gen,
+                "is_replay": False,
+            },
             daemon=True,
         ).start()
 
@@ -812,7 +972,7 @@ class AdvisorOverlayApp:
                 request = self.tracker.advisor_request()
                 self._submit_advice(request or self.tracker.build_advise_request())
 
-    def _run_request(self, request, seq, daemon):
+    def _run_request(self, request, seq, daemon, *, state_sig=None, choice_id=None, match_gen=None, is_replay=False):
         try:
             with self.request_lock:
                 if seq != self.req_seq or not self.running:
@@ -826,6 +986,17 @@ class AdvisorOverlayApp:
                     "opponentClass": request.get("opponentClass", ""),
                     "hasCoin": bool(request.get("hasCoin")),
                 }
+            if not is_replay and response.get("ok") and seq == self.req_seq and self.running:
+                autoplay = getattr(self, "autoplay", None)
+                if autoplay is not None:
+                    autoplay.on_decision(
+                        seq,
+                        request,
+                        response,
+                        state_sig=state_sig,
+                        choice_id=choice_id,
+                        match_gen=match_gen,
+                    )
             self.ui_queue.put(("response", response))
         except Exception:
             _trace("request_error")
@@ -863,7 +1034,7 @@ class AdvisorOverlayApp:
                                 last_signature = signature
                                 request = tracker.build_advise_request()
                 if request:
-                    self._run_request(request, seq, daemon)
+                    self._run_request(request, seq, daemon, is_replay=True)
                 else:
                     self.ui_queue.put(("request_status", (seq, "#f5b041", "日志中未解析到我方回合")))
             except Exception:
@@ -1065,6 +1236,15 @@ class AdvisorOverlayApp:
                     self.toggle_visible()
                 elif value == "F9":
                     self.toggle_click_through()
+                elif value == "F10":
+                    self.toggle_autoplay()
+                elif value == "F11":
+                    self.toggle_auto_queue()
+            elif kind == "auto_status":
+                if hasattr(self, "auto_status_var"):
+                    self.auto_status_var.set(value)
+            elif kind == "auto_state":
+                self._refresh_auto_buttons()
             elif kind == "footer":
                 self.footer_var.set(value)
             elif kind == "model_status":
@@ -1105,6 +1285,9 @@ class AdvisorOverlayApp:
         with self.tracker_lock:
             self.running = False
             daemon = self.daemon
+        autoplay = getattr(self, "autoplay", None)
+        if autoplay is not None:
+            autoplay.stop()
         self._save_settings()
         _trace("overlay_closed")
         try:

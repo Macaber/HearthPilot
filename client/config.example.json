@@ -4,6 +4,26 @@
   "alpha": 0.88,
   "x": 20,
   "y": 60,
+  "automation": {
+    "enabled": false,
+    "auto_queue": false,
+    "dry_run": false,
+    "require_foreground": true,
+    "auto_focus_window": false,
+    "pause_on_user_move": true,
+    "user_interrupt_px": 120,
+    "move_duration": 0.16,
+    "drag_duration": 0.22,
+    "action_delay": 0.25,
+    "confirm_timeout": 2.5,
+    "max_retries": 3,
+    "auto_queue_deck_slot": null,
+    "window_titles": [
+      "Hearthstone",
+      "炉石传说"
+    ],
+    "layout_overrides": {}
+  },
   "model": "../checkpoints/hearthpilot-r12a-eotv3-mild-18k.pt",
   "decks": "standard-decks-v3722.json",
   "backend_cwd": "../exp",
